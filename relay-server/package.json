@@ -1,0 +1,12 @@
+{
+  "name": "remotelocker-relay",
+  "version": "1.0.0",
+  "description": "Zero-trust HTTP long-poll relay server for RemoteLocker PC <-> Android internet fallback",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

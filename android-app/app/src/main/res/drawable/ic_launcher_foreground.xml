@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Shield outer -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M54,22 L78,32 L78,52 C78,68 67,80 54,86 C41,80 30,68 30,52 L30,32 Z" />
+    <!-- Shield inner cutout -->
+    <path
+        android:fillColor="#0B1221"
+        android:pathData="M54,28 L72,36 L72,52 C72,64 64,74 54,79 C44,74 36,64 36,52 L36,36 Z" />
+    <!-- Padlock shackle -->
+    <path
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="4.2"
+        android:strokeLineCap="round"
+        android:pathData="M46,52 L46,45 C46,40.5 49.5,37 54,37 C58.5,37 62,40.5 62,45 L62,52" />
+    <!-- Padlock body -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M42,51 L66,51 C67.6,51 69,52.4 69,54 L69,66 C69,67.6 67.6,69 66,69 L42,69 C40.4,69 39,67.6 39,66 L39,54 C39,52.4 40.4,51 42,51 Z" />
+    <!-- Keyhole -->
+    <path
+        android:fillColor="#0B1221"
+        android:pathData="M54,56.5 C55.6,56.5 57,57.9 57,59.5 C57,60.7 56.2,61.7 55.2,62.2 L55.8,65.5 L52.2,65.5 L52.8,62.2 C51.8,61.7 51,60.7 51,59.5 C51,57.9 52.4,56.5 54,56.5 Z" />
+</vector>

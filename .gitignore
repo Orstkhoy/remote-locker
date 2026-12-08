@@ -1,0 +1,32 @@
+# Build outputs & binaries (distributed via GitHub Releases)
+dist/
+*.apk
+*.aab
+*.exe
+*.dll
+*.pdb
+
+# Android / Gradle
+android-app/.gradle/
+android-app/build/
+android-app/app/build/
+android-app/local.properties
+android-app/.idea/
+android-app/.kotlin/
+*.iml
+*.hprof
+captures/
+
+# Secrets & local config
+config.json
+clipboard_history.json
+*.jks
+*.keystore
+.env
+.env.*
+
+# Node / OS
+node_modules/
+.DS_Store
+Thumbs.db
+*.log
