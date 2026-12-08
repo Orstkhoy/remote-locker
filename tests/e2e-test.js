@@ -170,8 +170,9 @@ async function run() {
     ]);
 
     const ping = await waitForUrl(`http://127.0.0.1:${TEST_LAN_PORT}/api/ping`);
-    assert.strictEqual(ping.json.version, "2.1");
+    assert.strictEqual(ping.json.version, "2.2");
     const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+    assert.strictEqual(cfg.RelayUrl, "https://remotelocker.onrender.com", "Default config should include built-in relay URL");
     const { DeviceId: deviceId, SharedSecret: secret } = cfg;
     console.log(`   PASS: Hub v2.0 online (deviceId=${deviceId})`);
 
@@ -419,7 +420,7 @@ async function run() {
       `   PASS: LAN JPEG (${lanFrame.buf.length} B), Relay JPEG (${relayJpeg.length} B), Remote Input, and Lock Guard verified!`
     );
 
-    console.log("\nALL V2.1 E2E TESTS PASSED!");
+    console.log("\nALL V2.2 E2E TESTS PASSED!");
   } finally {
     if (pcProc) pcProc.kill();
     if (relayProc) relayProc.kill();

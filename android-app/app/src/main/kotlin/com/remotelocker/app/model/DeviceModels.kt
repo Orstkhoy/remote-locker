@@ -3,13 +3,15 @@ package com.remotelocker.app.model
 import android.net.Uri
 import org.json.JSONObject
 
+const val DEFAULT_RELAY_URL = "https://remotelocker.onrender.com"
+
 data class PairedPc(
     val id: String,
     val name: String,
     val host: String,
     val port: Int = 9847,
     val secret: String,
-    val relayUrl: String = ""
+    val relayUrl: String = DEFAULT_RELAY_URL
 )
 
 data class DiscoveredPc(
@@ -95,7 +97,8 @@ object PairingUriParser {
             val host = uri.getQueryParameter("host")?.trim().orEmpty()
             val port = uri.getQueryParameter("port")?.toIntOrNull() ?: 9847
             val name = uri.getQueryParameter("name")?.trim().takeUnless { it.isNullOrEmpty() } ?: "My PC"
-            val relay = uri.getQueryParameter("relay")?.trim().orEmpty()
+            val relayParam = uri.getQueryParameter("relay")
+            val relay = if (relayParam != null) relayParam.trim() else DEFAULT_RELAY_URL
             if (id.isEmpty() || secret.isEmpty()) return null
             PairedPc(
                 id = id,

@@ -1,6 +1,6 @@
-# RemoteLocker Hub (v2.1) — Lock, Clipboard & File Drop, Desk Controls, and Live Screen
+# RemoteLocker Hub (v2.2) — Lock, Clipboard & File Drop, Desk Controls, and Live Screen
 
-An all-in-one **Windows PC + Android** companion hub with **Local Wi-Fi (LAN)** speed and automatic **Internet Relay fallback**:
+An all-in-one **Windows PC + Android** companion hub that works out of the box over **both Local Wi-Fi (LAN) and the Internet (mobile data)** — no relay setup required!
 
 - **Lock Tab:** Fullscreen multi-monitor PC lock + keyboard/cursor blocker, biometric phone unlock, and hidden Emergency Recovery PIN (`Ctrl+Shift+Alt+U` or bottom-right corner `Emergency PIN`).
 - **Clipboard Tab:** Two-way Phone ↔ PC clipboard sync, **Open Link on PC**, **Clipboard History** (up to 30 snippets), and **two-way Photo & File Drop** (up to 50 MB over Wi-Fi LAN, or ≤2.5 MB over Internet Relay).
@@ -12,7 +12,7 @@ An all-in-one **Windows PC + Android** companion hub with **Local Wi-Fi (LAN)** 
 ## Ready-to-Use Deliverables (`dist/`)
 
 - **Windows PC Hub:** `dist/RemoteLockerPC.exe` (standalone native Windows executable, zero dependencies)
-- **Android App APK (v2.1):** `dist/RemoteLocker.apk` (install directly over previous versions without losing your paired PC!)
+- **Android App APK (v2.2):** `dist/RemoteLocker.apk` (install directly over previous versions without losing your paired PC!)
 - **Internet Relay Server:** `relay-server/` (zero-dependency Node.js server + Dockerfile)
 
 ---
@@ -30,9 +30,11 @@ An all-in-one **Windows PC + Android** companion hub with **Local Wi-Fi (LAN)** 
 
 ---
 
-## Enabling Internet Relay Fallback (Optional)
+## Built-in Internet Relay (Zero Setup)
 
-Deploy `relay-server/` to Render, Railway, Fly.io, Docker, or any Node 18+ host, paste its HTTPS URL into **2. Internet Relay Fallback** in `RemoteLockerPC.exe`, click **Save**, and update the Relay URL in your Android app (**Edit Relay / IP** or re-scan QR).
+RemoteLocker comes pre-configured with a built-in zero-trust Internet Relay (`https://remotelocker.onrender.com`), so mobile-data / away-from-home connections work automatically as soon as you pair!
+
+*(Optional)* If you prefer to self-host your own private relay, deploy `relay-server/` to Render, Railway, Fly.io, Docker, or any Node 18+ host and replace the URL in **2. Internet Relay** on the PC dashboard (or clear it to use LAN Wi-Fi only).
 
 ---
 

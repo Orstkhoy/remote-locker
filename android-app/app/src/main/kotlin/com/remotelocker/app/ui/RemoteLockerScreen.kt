@@ -84,6 +84,7 @@ import androidx.compose.ui.unit.sp
 import androidx.fragment.app.FragmentActivity
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import com.remotelocker.app.model.DEFAULT_RELAY_URL
 import com.remotelocker.app.model.DiscoveredPc
 import com.remotelocker.app.model.PairedPc
 import com.remotelocker.app.model.PairingUriParser
@@ -845,7 +846,7 @@ private fun PairOrEditPcDialog(
     var port by remember { mutableStateOf((initialPc?.port ?: 9847).toString()) }
     var deviceId by remember { mutableStateOf(initialPc?.id ?: "") }
     var secret by remember { mutableStateOf(initialPc?.secret ?: "") }
-    var relayUrl by remember { mutableStateOf(initialPc?.relayUrl ?: "") }
+    var relayUrl by remember { mutableStateOf(initialPc?.relayUrl ?: DEFAULT_RELAY_URL) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
@@ -955,8 +956,8 @@ private fun PairOrEditPcDialog(
                 OutlinedTextField(
                     value = relayUrl,
                     onValueChange = { relayUrl = it },
-                    label = { Text("Internet Relay URL (optional)", fontSize = 12.sp) },
-                    placeholder = { Text("https://your-relay.onrender.com", fontSize = 12.sp) },
+                    label = { Text("Internet Relay URL (built-in default)", fontSize = 12.sp) },
+                    placeholder = { Text(DEFAULT_RELAY_URL, fontSize = 12.sp) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )

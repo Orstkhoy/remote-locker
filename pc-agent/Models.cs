@@ -19,7 +19,7 @@ namespace RemoteLockerPC
         public AppConfig()
         {
             LanPort = 9847;
-            RelayUrl = "";
+            RelayUrl = ConfigStore.DefaultRelayUrl;
             PcName = Environment.MachineName;
             UsingDefaultPin = true;
         }
@@ -82,6 +82,7 @@ namespace RemoteLockerPC
     public static class ConfigStore
     {
         public const string DefaultEmergencyPin = "246810";
+        public const string DefaultRelayUrl = "https://remotelocker.onrender.com";
 
         public static string GetDefaultConfigPath()
         {
@@ -125,7 +126,7 @@ namespace RemoteLockerPC
                 SharedSecret = Security.GenerateSecretHex(32),
                 PcName = Environment.MachineName,
                 LanPort = 9847,
-                RelayUrl = "",
+                RelayUrl = DefaultRelayUrl,
                 UsingDefaultPin = true
             };
             SetEmergencyPin(created, DefaultEmergencyPin, true);

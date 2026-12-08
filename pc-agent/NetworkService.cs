@@ -213,7 +213,7 @@ namespace RemoteLockerPC
                             {
                                 { "ok", true },
                                 { "app", "RemoteLocker" },
-                                { "version", "2.1" },
+                                { "version", "2.2" },
                                 { "deviceId", _config.DeviceId },
                                 { "pcName", _config.PcName },
                                 { "locked", _lockManager.IsLocked }

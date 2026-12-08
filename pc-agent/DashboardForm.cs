@@ -256,11 +256,11 @@ namespace RemoteLockerPC
             var netCard = CreateCard(new Point(348, 82), new Size(378, 188));
             Controls.Add(netCard);
 
-            netCard.Controls.Add(CreateSectionHeader("2. Internet Relay Fallback (Optional)", new Point(16, 14)));
+            netCard.Controls.Add(CreateSectionHeader("2. Internet Relay (Built-in)", new Point(16, 14)));
 
             var relayHint = new Label
             {
-                Text = "LAN Wi-Fi works automatically. Add your Relay Server URL\nfor Lock, Clipboard & Desk controls over mobile data:",
+                Text = "Works over Wi-Fi AND mobile data automatically out of the box.\nLeave default, change to your own relay, or clear to use LAN only:",
                 Font = new Font("Segoe UI", 8.5f),
                 ForeColor = Color.FromArgb(148, 163, 184),
                 Location = new Point(16, 40),
