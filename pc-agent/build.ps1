@@ -16,6 +16,7 @@ $sources = @(
     "Security.cs",
     "QrEncoder.cs",
     "InputBlocker.cs",
+    "PinVerifyDialog.cs",
     "LockOverlayForm.cs",
     "DeskControlService.cs",
     "ClipboardAndDropService.cs",

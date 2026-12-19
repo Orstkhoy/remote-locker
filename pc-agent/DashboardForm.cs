@@ -34,6 +34,8 @@ namespace RemoteLockerPC
         private Label _pinBannerLabel;
         private TextBox _newPinBox;
         private CheckBox _startupCheck;
+        private ProgressBar _transferBar;
+        private bool _suppressStartupPrompt;
 
         public DashboardForm(AppConfig config, string configPath)
         {
@@ -61,8 +63,13 @@ namespace RemoteLockerPC
             BuildUi();
             BuildTrayIcon();
 
+            AllowDrop = true;
+            DragEnter += OnDashboardDragEnter;
+            DragDrop += OnDashboardDragDrop;
+
             _lockManager.LockStateChanged += locked => SafeUiUpdate(RefreshStatus);
             _network.StatusUpdated += () => SafeUiUpdate(RefreshStatus);
+            _network.TransferProgress += (label, done, total) => SafeUiUpdate(() => UpdateTransferProgress(label, done, total));
 
             _network.Start();
             RefreshQrAndPairing();
@@ -91,7 +98,7 @@ namespace RemoteLockerPC
 
             var subtitle = new Label
             {
-                Text = "Lock • Clipboard & Drop • Desk • Live Screen",
+                Text = "Lock • Clipboard & LAN Drop • Desk • Live Screen",
                 Font = new Font("Segoe UI", 8.5f),
                 ForeColor = Color.FromArgb(148, 163, 184),
                 Location = new Point(24, 38),
@@ -186,18 +193,19 @@ namespace RemoteLockerPC
             var regenBtn = CreateButton("Reset Secret", Color.FromArgb(51, 65, 85), new Point(158, 334), new Size(134, 28));
             regenBtn.Click += (s, e) =>
             {
-                var confirm = MessageBox.Show(
-                    "Regenerating the secret will disconnect all currently paired phones until re-paired.\nContinue?",
+                if (!PinVerifyDialog.Prompt(
+                    this,
                     "Reset Pairing Secret",
-                    MessageBoxButtons.YesNo,
-                    MessageBoxIcon.Warning);
-                if (confirm == DialogResult.Yes)
+                    "Enter your Emergency PIN to reset the secret and disconnect paired phones.",
+                    _config))
                 {
-                    _config.SharedSecret = Security.GenerateSecretHex(32);
-                    ConfigStore.Save(_configPath, _config);
-                    RefreshQrAndPairing();
-                    _lastEventLabel.Text = "Secret regenerated — re-pair your phone";
+                    _lastEventLabel.Text = "Reset Secret cancelled (PIN required)";
+                    return;
                 }
+                _config.SharedSecret = Security.GenerateSecretHex(32);
+                ConfigStore.Save(_configPath, _config);
+                RefreshQrAndPairing();
+                _lastEventLabel.Text = "Secret regenerated — re-pair your phone";
             };
             leftCard.Controls.Add(regenBtn);
 
@@ -214,7 +222,7 @@ namespace RemoteLockerPC
             // Quick File Drop buttons
             var dropLabel = new Label
             {
-                Text = "File Drop (Downloads\\RemoteLocker Drops):",
+                Text = "LAN File Drop (or drag files onto window):",
                 Font = new Font("Segoe UI Semibold", 8.5f),
                 ForeColor = Color.FromArgb(203, 213, 225),
                 Location = new Point(16, 400),
@@ -222,23 +230,15 @@ namespace RemoteLockerPC
             };
             leftCard.Controls.Add(dropLabel);
 
-            var shareFileBtn = CreateButton("Share File -> Phone", Color.FromArgb(16, 185, 129), new Point(16, 426), new Size(140, 30));
-            shareFileBtn.Font = new Font("Segoe UI Semibold", 8.5f);
+            var shareFileBtn = CreateButton("Share File(s) -> Phone", Color.FromArgb(16, 185, 129), new Point(16, 426), new Size(144, 30));
+            shareFileBtn.Font = new Font("Segoe UI Semibold", 8.2f);
             shareFileBtn.Click += (s, e) =>
             {
-                using (var ofd = new OpenFileDialog { Title = "Select file to make downloadable on your phone" })
+                using (var ofd = new OpenFileDialog { Title = "Select file(s) to share with your phone", Multiselect = true })
                 {
                     if (ofd.ShowDialog() == DialogResult.OK)
                     {
-                        try
-                        {
-                            string saved = _clipDropService.CopyLocalFileToDrops(ofd.FileName);
-                            _lastEventLabel.Text = "Ready on phone (Clipboard tab -> Files): " + saved;
-                        }
-                        catch (Exception ex)
-                        {
-                            MessageBox.Show("Failed to share file: " + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                        }
+                        ShareLocalFiles(ofd.FileNames);
                     }
                 }
             };
@@ -319,7 +319,26 @@ namespace RemoteLockerPC
                 AutoSize = true,
                 Checked = IsStartupEnabled()
             };
-            _startupCheck.CheckedChanged += (s, e) => SetStartupEnabled(_startupCheck.Checked);
+            _startupCheck.CheckedChanged += (s, e) =>
+            {
+                if (_suppressStartupPrompt) return;
+                if (!_startupCheck.Checked)
+                {
+                    if (!PinVerifyDialog.Prompt(
+                        this,
+                        "Disable Auto-Startup",
+                        "Enter your Emergency PIN to stop RemoteLocker from starting with Windows.",
+                        _config))
+                    {
+                        _suppressStartupPrompt = true;
+                        _startupCheck.Checked = true;
+                        _suppressStartupPrompt = false;
+                        _lastEventLabel.Text = "Auto-startup change blocked (PIN required)";
+                        return;
+                    }
+                }
+                SetStartupEnabled(_startupCheck.Checked);
+            };
             netCard.Controls.Add(_startupCheck);
 
             // RIGHT MIDDLE CARD: Emergency Recovery PIN
@@ -369,6 +388,18 @@ namespace RemoteLockerPC
                     MessageBox.Show("Emergency PIN must be 4 to 12 numeric digits.", "Invalid PIN", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
+                if (!_config.UsingDefaultPin)
+                {
+                    if (!PinVerifyDialog.Prompt(
+                        this,
+                        "Verify Current PIN",
+                        "Enter your current Emergency PIN before changing it.",
+                        _config))
+                    {
+                        _lastEventLabel.Text = "PIN change cancelled (current PIN required)";
+                        return;
+                    }
+                }
                 ConfigStore.SetEmergencyPin(_config, pin, false);
                 ConfigStore.Save(_configPath, _config);
                 _newPinBox.Text = "";
@@ -385,13 +416,24 @@ namespace RemoteLockerPC
 
             _lastEventLabel = new Label
             {
-                Text = "Ready — closing this window minimizes RemoteLocker to the System Tray.",
+                Text = "Ready — closing this window minimizes to tray. Exiting requires your PIN.",
                 Font = new Font("Segoe UI", 8.5f),
                 ForeColor = Color.FromArgb(148, 163, 184),
                 Location = new Point(14, 34),
-                Size = new Size(350, 44)
+                Size = new Size(350, 32)
             };
             statusCard.Controls.Add(_lastEventLabel);
+
+            _transferBar = new ProgressBar
+            {
+                Location = new Point(14, 70),
+                Size = new Size(350, 10),
+                Minimum = 0,
+                Maximum = 100,
+                Value = 0,
+                Visible = false
+            };
+            statusCard.Controls.Add(_transferBar);
         }
 
         private void BuildTrayIcon()
@@ -401,11 +443,22 @@ namespace RemoteLockerPC
             menu.Items.Add("Open Drops Folder", null, (s, e) => { try { Process.Start("explorer.exe", _clipDropService.DropsDirectory); } catch { } });
             menu.Items.Add("Lock PC Now", null, (s, e) => _lockManager.Lock());
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add("Exit RemoteLocker", null, (s, e) =>
+            menu.Items.Add("Exit RemoteLocker (PIN)", null, (s, e) =>
             {
                 if (_lockManager.IsLocked)
                 {
                     MessageBox.Show("Unlock the PC first before exiting RemoteLocker.", "PC Locked", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    return;
+                }
+                if (!PinVerifyDialog.Prompt(
+                    this,
+                    "Exit RemoteLocker",
+                    "Enter your Emergency Recovery PIN to close RemoteLocker Hub.",
+                    _config))
+                {
+                    _lastEventLabel.Text = "Exit blocked — Emergency PIN verification required";
+                    if (_trayIcon != null)
+                        _trayIcon.ShowBalloonTip(2000, "Exit Protected", "RemoteLocker stays active until your Emergency PIN is verified.", ToolTipIcon.Warning);
                     return;
                 }
                 _forceExit = true;
@@ -420,6 +473,59 @@ namespace RemoteLockerPC
                 Visible = true
             };
             _trayIcon.DoubleClick += (s, e) => RestoreFromTray();
+        }
+
+        private void OnDashboardDragEnter(object sender, DragEventArgs e)
+        {
+            if (e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop))
+                e.Effect = DragDropEffects.Copy;
+        }
+
+        private void OnDashboardDragDrop(object sender, DragEventArgs e)
+        {
+            if (e.Data == null || !e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            var paths = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (paths != null && paths.Length > 0)
+                ShareLocalFiles(paths);
+        }
+
+        private void ShareLocalFiles(string[] paths)
+        {
+            int count = 0;
+            string lastSaved = "";
+            foreach (string p in paths)
+            {
+                try
+                {
+                    if (System.IO.File.Exists(p))
+                    {
+                        lastSaved = _clipDropService.CopyLocalFileToDrops(p);
+                        count++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("Failed to share file: " + ex.Message, "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+            if (count == 1)
+                _lastEventLabel.Text = "Ready on phone (Clipboard & Drop): " + lastSaved;
+            else if (count > 1)
+                _lastEventLabel.Text = "Ready on phone (" + count + " files added to Drops folder)";
+        }
+
+        private void UpdateTransferProgress(string label, long done, long total)
+        {
+            if (total <= 0)
+            {
+                _transferBar.Visible = false;
+                _transferBar.Value = 0;
+                return;
+            }
+            int pct = (int)Math.Min(100, Math.Max(0, (done * 100L) / total));
+            _transferBar.Visible = true;
+            _transferBar.Value = pct;
+            _lastEventLabel.Text = label + " (" + pct + "%)";
         }
 
         private void RestoreFromTray()

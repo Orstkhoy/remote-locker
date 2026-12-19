@@ -78,7 +78,7 @@ function httpRaw(method, urlStr, bodyBuf = null, extraHeaders = {}) {
           try {
             json = text ? JSON.parse(text) : null;
           } catch {}
-          resolve({ status: res.statusCode, buf, text, json });
+          resolve({ status: res.statusCode, headers: res.headers, buf, text, json });
         });
       }
     );
@@ -170,7 +170,7 @@ async function run() {
     ]);
 
     const ping = await waitForUrl(`http://127.0.0.1:${TEST_LAN_PORT}/api/ping`);
-    assert.strictEqual(ping.json.version, "2.2");
+    assert.strictEqual(ping.json.version, "2.3");
     const cfg = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
     assert.strictEqual(cfg.RelayUrl, "https://remotelocker.onrender.com", "Default config should include built-in relay URL");
     const { DeviceId: deviceId, SharedSecret: secret } = cfg;
@@ -262,7 +262,8 @@ async function run() {
     console.log("   PASS: Clipboard sync, history, and URL scheme safety verified");
 
     console.log("6) Testing Binary LAN File Upload & Download...");
-    const testBytes = crypto.randomBytes(64 * 1024); // 64 KB binary file
+    const testBytes = crypto.randomBytes(192 * 1024); // 192 KB multi-chunk binary file
+    const expectedSha = crypto.createHash("sha256").update(testBytes).digest("hex");
     const fileName = "vacation_photo.jpg";
     const tsUp = Date.now();
     const nonceUp = crypto.randomUUID();
@@ -274,9 +275,27 @@ async function run() {
       "X-Nonce": nonceUp,
       "X-Signature": sigUp,
       "X-Filename": encodeURIComponent(fileName),
+      "X-Content-SHA256": expectedSha,
     });
     assert.strictEqual(upRes.status, 200);
     assert.strictEqual(upRes.json.fileName, fileName);
+    assert.strictEqual(upRes.json.sha256, expectedSha);
+    assert.strictEqual(upRes.json.verified, true);
+
+    // Corrupted SHA-256 must be rejected (400) and not saved
+    const tsBadSha = Date.now();
+    const nonceBadSha = crypto.randomUUID();
+    const sigBadSha = hmacHex(secret, `FILE_UPLOAD|${deviceId}|${tsBadSha}|${nonceBadSha}|corrupt.bin`);
+    const badShaRes = await httpRaw("POST", `http://127.0.0.1:${TEST_LAN_PORT}/api/files/upload`, testBytes, {
+      "Content-Type": "application/octet-stream",
+      "X-Device-Id": deviceId,
+      "X-Timestamp": String(tsBadSha),
+      "X-Nonce": nonceBadSha,
+      "X-Signature": sigBadSha,
+      "X-Filename": "corrupt.bin",
+      "X-Content-SHA256": "0".repeat(64),
+    });
+    assert.strictEqual(badShaRes.status, 400);
 
     const listRes = await httpJson("POST", `http://127.0.0.1:${TEST_LAN_PORT}/api/command`, makeEnvelope("FILE_LIST", deviceId, secret));
     assert.strictEqual(listRes.status, 200);
@@ -304,10 +323,17 @@ async function run() {
       "Downloaded bytes must match uploaded bytes identically"
     );
 
+    assert.strictEqual(dlRes.headers["x-content-sha256"], expectedSha, "Download must return X-Content-SHA256 header");
+
     // Unauthenticated download must be rejected (401)
     const badDl = await httpRaw("GET", `http://127.0.0.1:${TEST_LAN_PORT}/api/files/download?name=${fileName}`);
     assert.strictEqual(badDl.status, 401);
-    console.log("   PASS: 64 KB binary LAN upload/download bit-exact + auth enforced");
+
+    // Delete dropped file via signed FILE_DELETE command
+    const delRes = await httpJson("POST", `http://127.0.0.1:${TEST_LAN_PORT}/api/command`, makeEnvelope("FILE_DELETE", deviceId, secret, fileName));
+    assert.strictEqual(delRes.status, 200);
+    assert(!delRes.json.payload.files.some((f) => f.name === fileName), "Deleted file must no longer appear in FILE_LIST");
+    console.log("   PASS: Streaming SHA-256 LAN upload/download, tamper rejection, auth & FILE_DELETE verified");
 
     console.log("7) Testing UDP Auto-Discovery...");
     const disc = await testUdpDiscovery(deviceId);

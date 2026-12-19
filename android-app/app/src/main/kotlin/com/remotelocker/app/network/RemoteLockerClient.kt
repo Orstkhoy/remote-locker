@@ -9,7 +9,10 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.OutputStream
+import java.security.MessageDigest
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.HttpURLConnection
@@ -25,6 +28,15 @@ data class FileDownloadResult(
     val ok: Boolean,
     val fileName: String = "",
     val bytes: ByteArray? = null,
+    val transport: String = "none",
+    val error: String? = null
+)
+
+data class StreamDownloadResult(
+    val ok: Boolean,
+    val fileName: String = "",
+    val bytesTransferred: Long = 0L,
+    val sha256Verified: Boolean = false,
     val transport: String = "none",
     val error: String? = null
 )
@@ -247,6 +259,210 @@ class RemoteLockerClient {
         }
 
         FileDownloadResult(ok = false, error = "PC unreachable on LAN for file download")
+    }
+
+    /**
+     * Streams a file directly from InputStream -> PC in 64 KB chunks with SHA-256 verification.
+     * Supports up to 2 GB over LAN without buffering the file in RAM, with Relay Base64 fallback for <= 2.5 MB.
+     */
+    suspend fun uploadFileStream(
+        pc: PairedPc,
+        fileName: String,
+        fileSize: Long,
+        sha256Hex: String?,
+        openStream: () -> InputStream?,
+        onProgress: (Long, Long) -> Unit = { _, _ -> }
+    ): CommandResult = withContext(Dispatchers.IO) {
+        val safeName = sanitizeName(fileName)
+
+        // 1. Try direct streaming binary LAN upload
+        if (pc.host.isNotBlank() && fileSize > 0L) {
+            var conn: HttpURLConnection? = null
+            try {
+                val auth = CryptoSigner.buildHeaderAuth("FILE_UPLOAD", pc.id, pc.secret, safeName)
+                val encodedName = URLEncoder.encode(safeName, "UTF-8").replace("+", "%20")
+                val url = URL("http://${pc.host.trim()}:${pc.port}/api/files/upload")
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 4000
+                    readTimeout = 300000
+                    doOutput = true
+                    setFixedLengthStreamingMode(fileSize)
+                    setRequestProperty("Content-Type", "application/octet-stream")
+                    setRequestProperty("X-Device-Id", auth.deviceId)
+                    setRequestProperty("X-Timestamp", auth.timestampMs.toString())
+                    setRequestProperty("X-Nonce", auth.nonce)
+                    setRequestProperty("X-Signature", auth.signature)
+                    setRequestProperty("X-Filename", encodedName)
+                    if (!sha256Hex.isNullOrBlank()) {
+                        setRequestProperty("X-Content-SHA256", sha256Hex)
+                    }
+                }
+                val input = openStream()
+                    ?: return@withContext CommandResult(ok = false, error = "Could not open file stream", transport = "none")
+                input.use { srcStream ->
+                    conn.outputStream.use { os ->
+                        val buf = ByteArray(65536)
+                        var sent = 0L
+                        var lastReport = 0L
+                        while (true) {
+                            val r = srcStream.read(buf)
+                            if (r <= 0) break
+                            os.write(buf, 0, r)
+                            sent += r
+                            if (sent - lastReport >= 131072L || sent >= fileSize) {
+                                lastReport = sent
+                                onProgress(sent, fileSize)
+                            }
+                        }
+                        os.flush()
+                    }
+                }
+                val code = conn.responseCode
+                val respStream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val body = respStream?.use { BufferedReader(InputStreamReader(it, StandardCharsets.UTF_8)).readText() }.orEmpty()
+                if (code in 200..299 && body.isNotBlank()) {
+                    val obj = JSONObject(body)
+                    val verified = obj.optBoolean("verified", false)
+                    val suffix = if (verified) " (SHA-256 verified)" else ""
+                    return@withContext CommandResult(
+                        ok = obj.optBoolean("ok", true),
+                        message = "Dropped ${obj.optString("fileName", safeName)} to PC$suffix",
+                        transport = "lan",
+                        payload = obj
+                    )
+                }
+                if (code == 401) {
+                    return@withContext CommandResult(ok = false, error = "Authentication rejected by PC", transport = "lan")
+                }
+                if (code == 400 && body.isNotBlank()) {
+                    val err = JSONObject(body).optString("error", "Upload rejected by PC")
+                    return@withContext CommandResult(ok = false, error = err, transport = "lan")
+                }
+            } catch (_: Exception) {
+                // fall through to relay if small enough
+            } finally {
+                conn?.disconnect()
+            }
+        }
+
+        // 2. Fallback to Relay Base64 upload for files <= 2.5 MB
+        if (pc.relayUrl.isNotBlank()) {
+            if (fileSize > MAX_RELAY_FILE_BYTES) {
+                return@withContext CommandResult(
+                    ok = false,
+                    error = "File is >2.5 MB — connect to the same Wi-Fi (LAN) for large streaming drops",
+                    transport = "none"
+                )
+            }
+            val bytes = openStream()?.use { it.readBytes() }
+                ?: return@withContext CommandResult(ok = false, error = "Could not read file for relay upload", transport = "none")
+            onProgress(bytes.size.toLong(), bytes.size.toLong())
+            val payloadJson = JSONObject().apply {
+                put("name", safeName)
+                put("base64", Base64.encodeToString(bytes, Base64.NO_WRAP))
+            }.toString()
+            return@withContext sendCommand(pc, "FILE_UPLOAD_B64", payloadJson)
+        }
+
+        CommandResult(ok = false, error = "Could not reach PC over Wi-Fi to drop file", transport = "none")
+    }
+
+    /**
+     * Streams a dropped file from PC -> Phone OutputStream in 64 KB chunks with SHA-256 integrity verification.
+     */
+    suspend fun downloadFileStream(
+        pc: PairedPc,
+        fileName: String,
+        outputStream: OutputStream,
+        onProgress: (Long, Long) -> Unit = { _, _ -> }
+    ): StreamDownloadResult = withContext(Dispatchers.IO) {
+        val safeName = sanitizeName(fileName)
+
+        // 1. Try direct streaming binary LAN download
+        if (pc.host.isNotBlank()) {
+            var conn: HttpURLConnection? = null
+            try {
+                val auth = CryptoSigner.buildHeaderAuth("FILE_DOWNLOAD", pc.id, pc.secret, safeName)
+                val encoded = URLEncoder.encode(safeName, "UTF-8")
+                val url = URL("http://${pc.host.trim()}:${pc.port}/api/files/download?name=$encoded")
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 4000
+                    readTimeout = 300000
+                    setRequestProperty("X-Device-Id", auth.deviceId)
+                    setRequestProperty("X-Timestamp", auth.timestampMs.toString())
+                    setRequestProperty("X-Nonce", auth.nonce)
+                    setRequestProperty("X-Signature", auth.signature)
+                }
+                val code = conn.responseCode
+                if (code == 200) {
+                    val totalBytes = conn.contentLengthLong
+                    val expectedSha = conn.getHeaderField("X-Content-SHA256")?.trim()?.lowercase().orEmpty()
+                    val digest = MessageDigest.getInstance("SHA-256")
+                    var received = 0L
+                    var lastReport = 0L
+                    conn.inputStream.use { input ->
+                        val buf = ByteArray(65536)
+                        while (true) {
+                            val r = input.read(buf)
+                            if (r <= 0) break
+                            outputStream.write(buf, 0, r)
+                            digest.update(buf, 0, r)
+                            received += r
+                            if (received - lastReport >= 131072L || (totalBytes > 0 && received >= totalBytes)) {
+                                lastReport = received
+                                onProgress(received, totalBytes.coerceAtLeast(received))
+                            }
+                        }
+                        outputStream.flush()
+                    }
+                    val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (expectedSha.isNotEmpty() && actualSha != expectedSha) {
+                        return@withContext StreamDownloadResult(
+                            ok = false,
+                            fileName = safeName,
+                            error = "SHA-256 checksum mismatch on downloaded file"
+                        )
+                    }
+                    return@withContext StreamDownloadResult(
+                        ok = true,
+                        fileName = safeName,
+                        bytesTransferred = received,
+                        sha256Verified = expectedSha.isNotEmpty(),
+                        transport = "lan"
+                    )
+                }
+            } catch (_: Exception) {
+                // fall through to relay
+            } finally {
+                conn?.disconnect()
+            }
+        }
+
+        // 2. Fallback to Relay Base64 download
+        if (pc.relayUrl.isNotBlank()) {
+            val res = sendCommand(pc, "FILE_DOWNLOAD_B64", safeName)
+            if (res.ok && res.payload != null) {
+                val b64 = res.payload.optString("base64", "")
+                if (b64.isNotEmpty()) {
+                    val decoded = Base64.decode(b64, Base64.DEFAULT)
+                    outputStream.write(decoded)
+                    outputStream.flush()
+                    onProgress(decoded.size.toLong(), decoded.size.toLong())
+                    return@withContext StreamDownloadResult(
+                        ok = true,
+                        fileName = res.payload.optString("fileName", safeName),
+                        bytesTransferred = decoded.size.toLong(),
+                        sha256Verified = false,
+                        transport = res.transport
+                    )
+                }
+            }
+            return@withContext StreamDownloadResult(ok = false, error = res.error ?: "Download failed")
+        }
+
+        StreamDownloadResult(ok = false, error = "PC unreachable on LAN for file download")
     }
 
     /**

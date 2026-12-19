@@ -1,4 +1,4 @@
-# RemoteLocker Protocol Specification (v2 — Lock + Clipboard + Desk)
+# RemoteLocker Protocol Specification (v2.3 — Lock + Clipboard & LAN Drop + Desk + Screen)
 
 ## 1. Cryptographic Authentication
 
@@ -43,13 +43,14 @@ Signed command JSON envelope:
 - `CLIP_SET` (`data` = text) -> sets Windows clipboard & adds to history, returns updated clipboard + history
 - `OPEN_URL` (`data` = `http://...` or `https://...`) -> opens URL in default Windows browser
 
-### File Drop Actions
+### LAN File Drop Actions
 - `FILE_LIST` -> lists files in `%USERPROFILE%\Downloads\RemoteLocker Drops\` (`[{ name, sizeBytes, modifiedMs }]`)
-- `FILE_UPLOAD_B64` (`data` = JSON `{"name":"photo.jpg","base64":"..."}`) -> saves small file (<3 MB, works over Relay & LAN)
-- `FILE_DOWNLOAD_B64` (`data` = filename) -> returns `{ ok, fileName, base64 }` (small files <3 MB over Relay & LAN)
-- Binary LAN endpoints (up to 50 MB, zero base64 overhead):
-  - `POST /api/files/upload` with headers `X-Device-Id`, `X-Timestamp`, `X-Nonce`, `X-Filename` (URL-encoded), `X-Signature` = HMAC of `FILE_UPLOAD|<deviceId>|<timestampMs>|<nonce>|<safeFilename>`
-  - `GET /api/files/download?name=<encodedName>` with headers `X-Device-Id`, `X-Timestamp`, `X-Nonce`, `X-Signature` = HMAC of `FILE_DOWNLOAD|<deviceId>|<timestampMs>|<nonce>|<safeFilename>`
+- `FILE_DELETE` (`data` = filename) -> safely deletes a dropped file inside `RemoteLocker Drops` and returns updated `files` list
+- `FILE_UPLOAD_B64` (`data` = JSON `{"name":"photo.jpg","base64":"..."}`) -> saves small file (<=2.5 MB, works over Relay & LAN)
+- `FILE_DOWNLOAD_B64` (`data` = filename) -> returns `{ ok, fileName, base64 }` (small files <=2.5 MB over Relay & LAN)
+- Streaming binary LAN endpoints (64 KB chunks, zero RAM buffering, up to **2 GB** with end-to-end SHA-256 verification):
+  - `POST /api/files/upload` with headers `X-Device-Id`, `X-Timestamp`, `X-Nonce`, `X-Filename` (URL-encoded), optional `X-Content-SHA256`, and `X-Signature` = HMAC of `FILE_UPLOAD|<deviceId>|<timestampMs>|<nonce>|<safeFilename>`. Streams directly to a `.part` temp file, verifies SHA-256 before moving into place, and returns `{ ok, fileName, sizeBytes, sha256, verified, folder, transport }`.
+  - `GET /api/files/download?name=<encodedName>` with headers `X-Device-Id`, `X-Timestamp`, `X-Nonce`, `X-Signature` = HMAC of `FILE_DOWNLOAD|<deviceId>|<timestampMs>|<nonce>|<safeFilename>`. Streams in 64 KB chunks and includes `X-Content-SHA256` response header.
 
 ### PC Desk Stats, Media, Volume & Power Actions
 - `STATS` -> returns live `{ cpuPercent, ramUsedMb, ramTotalMb, ramPercent, diskUsedGb, diskTotalGb, diskPercent, netDownKbps, netUpKbps, uptimeSec, batteryPercent, isCharging, volumePercent, isMuted, timerActive, timerAction, timerRemainingSec }`
@@ -57,3 +58,8 @@ Signed command JSON envelope:
 - `VOLUME_SET` (`data` = `"0"`..`"100"` or `"MUTE_TOGGLE"`) -> returns updated `volumePercent`, `isMuted`
 - `POWER` (`data` = `"SLEEP"` | `"SHUTDOWN"` | `"RESTART"`)
 - `POWER_TIMER` (`data` = JSON `{"action":"SLEEP"|"SHUTDOWN"|"CANCEL","minutes":30}`)
+
+### Screen & Remote Control Actions
+- `SCREEN_INFO` -> lists connected monitors
+- `SCREEN_FRAME_B64` / `GET /api/screen/frame` -> live JPEG screen capture
+- `REMOTE_INPUT` -> remote mouse/scroll/keyboard input (blocked while PC is locked)

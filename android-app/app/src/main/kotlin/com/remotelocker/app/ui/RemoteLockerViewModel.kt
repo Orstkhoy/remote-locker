@@ -35,6 +35,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -55,6 +57,9 @@ data class RemoteLockerUiState(
     val clipboardHistory: List<ClipboardHistoryItem> = emptyList(),
     val droppedFiles: List<DroppedFileItem> = emptyList(),
     val isTransferringFile: Boolean = false,
+    val transferLabel: String = "",
+    val transferProgress: Float = 0f,
+    val transferDetail: String = "",
     val clipNotice: String = "",
     // Desk Monitor & Controls state
     val pcStats: PcStats? = null,
@@ -300,33 +305,99 @@ class RemoteLockerViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun uploadFileUriToPc(uri: Uri) {
+        uploadFileUrisToPc(listOf(uri))
+    }
+
+    fun uploadFileUrisToPc(uris: List<Uri>) {
         val pc = _uiState.value.selectedDevice ?: return
+        if (uris.isEmpty()) return
+        val maxLanBytes = 2L * 1024L * 1024L * 1024L // 2 GB
+
         viewModelScope.launch {
-            _uiState.update { it.copy(isTransferringFile = true, clipNotice = "Uploading file to PC...") }
             val app = getApplication<Application>()
-            val (name, bytes) = withContext(Dispatchers.IO) {
-                val resolvedName = resolveDisplayName(app, uri)
-                val data = app.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                resolvedName to data
-            }
-            if (bytes == null || bytes.isEmpty()) {
-                _uiState.update { it.copy(isTransferringFile = false, clipNotice = "Could not read selected file") }
-                return@launch
-            }
-            if (bytes.size > 50 * 1024 * 1024) {
-                _uiState.update { it.copy(isTransferringFile = false, clipNotice = "File exceeds 50 MB limit") }
-                return@launch
+            var successCount = 0
+            var lastTransport = _uiState.value.activeTransport
+            var lastError: String? = null
+            var lastMessage: String? = null
+
+            for ((index, uri) in uris.withIndex()) {
+                val batchPrefix = if (uris.size > 1) "[${index + 1}/${uris.size}] " else ""
+                val name = withContext(Dispatchers.IO) { resolveDisplayName(app, uri) }
+
+                _uiState.update {
+                    it.copy(
+                        isTransferringFile = true,
+                        transferLabel = "${batchPrefix}Hashing $name...",
+                        transferProgress = 0f,
+                        transferDetail = "Computing SHA-256...",
+                        clipNotice = "${batchPrefix}Preparing $name..."
+                    )
+                }
+
+                val meta = withContext(Dispatchers.IO) { computeUriSizeAndSha256(app, uri) }
+                if (meta == null || meta.first <= 0L) {
+                    lastError = "Could not read '$name'"
+                    continue
+                }
+                val (fileSize, sha256Hex) = meta
+                if (fileSize > maxLanBytes) {
+                    lastError = "'$name' exceeds 2 GB LAN limit"
+                    continue
+                }
+
+                _uiState.update {
+                    it.copy(
+                        transferLabel = "${batchPrefix}Sending $name",
+                        transferProgress = 0f,
+                        transferDetail = "0 / ${formatByteSize(fileSize)}"
+                    )
+                }
+
+                val res = client.uploadFileStream(
+                    pc = pc,
+                    fileName = name,
+                    fileSize = fileSize,
+                    sha256Hex = sha256Hex,
+                    openStream = { app.contentResolver.openInputStream(uri) },
+                    onProgress = { sent, total ->
+                        val ratio = if (total > 0L) (sent.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 1f
+                        val pct = (ratio * 100f).toInt()
+                        _uiState.update {
+                            it.copy(
+                                transferProgress = ratio,
+                                transferDetail = "$pct% • ${formatByteSize(sent)} / ${formatByteSize(total)}"
+                            )
+                        }
+                    }
+                )
+
+                if (res.ok) {
+                    successCount++
+                    lastTransport = res.transport
+                    lastMessage = res.message
+                } else {
+                    lastError = res.error ?: "Failed to upload '$name'"
+                }
             }
 
-            val res = client.uploadFile(pc, name, bytes)
+            val summary = when {
+                uris.size == 1 && successCount == 1 -> lastMessage ?: "File dropped to PC!"
+                successCount == uris.size -> "Dropped $successCount files to PC (SHA-256 verified)"
+                successCount > 0 -> "Dropped $successCount/${uris.size} files (${lastError ?: "some failed"})"
+                else -> lastError ?: "Upload failed"
+            }
+
             _uiState.update {
                 it.copy(
                     isTransferringFile = false,
-                    activeTransport = if (res.ok) res.transport else it.activeTransport,
-                    clipNotice = if (res.ok) (res.message ?: "File dropped to PC!") else (res.error ?: "Upload failed")
+                    transferLabel = "",
+                    transferProgress = 0f,
+                    transferDetail = "",
+                    activeTransport = lastTransport,
+                    clipNotice = summary
                 )
             }
-            if (res.ok) {
+            if (successCount > 0) {
                 val listRes = client.sendCommand(pc, "FILE_LIST")
                 if (listRes.ok && listRes.payload != null) applyFilesPayload(listRes.payload)
             }
@@ -336,27 +407,137 @@ class RemoteLockerViewModel(application: Application) : AndroidViewModel(applica
     fun downloadFileFromPc(fileName: String) {
         val pc = _uiState.value.selectedDevice ?: return
         viewModelScope.launch {
-            _uiState.update { it.copy(isTransferringFile = true, clipNotice = "Downloading $fileName...") }
-            val res = client.downloadFile(pc, fileName)
-            if (res.ok && res.bytes != null) {
-                val savedOk = withContext(Dispatchers.IO) {
-                    saveBytesToPhoneDownloads(getApplication(), res.fileName.ifBlank { fileName }, res.bytes)
-                }
-                _uiState.update {
-                    it.copy(
-                        isTransferringFile = false,
-                        activeTransport = res.transport,
-                        clipNotice = if (savedOk) "Saved '$fileName' to Downloads!" else "Failed to save file to Downloads"
-                    )
-                }
-            } else {
-                _uiState.update {
-                    it.copy(
-                        isTransferringFile = false,
-                        clipNotice = res.error ?: "Download failed"
+            _uiState.update {
+                it.copy(
+                    isTransferringFile = true,
+                    transferLabel = "Downloading $fileName",
+                    transferProgress = 0f,
+                    transferDetail = "Connecting...",
+                    clipNotice = "Downloading $fileName..."
+                )
+            }
+            val app = getApplication<Application>()
+            val result = withContext(Dispatchers.IO) {
+                var targetUri: Uri? = null
+                var targetFile: File? = null
+                try {
+                    val outStream = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val values = ContentValues().apply {
+                            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                            put(MediaStore.Downloads.MIME_TYPE, "application/octet-stream")
+                            put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/RemoteLocker")
+                        }
+                        targetUri = app.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        targetUri?.let { app.contentResolver.openOutputStream(it) }
+                    } else {
+                        val dir = File(
+                            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                            "RemoteLocker"
+                        )
+                        dir.mkdirs()
+                        targetFile = File(dir, fileName)
+                        FileOutputStream(targetFile)
+                    }
+
+                    if (outStream == null) {
+                        return@withContext com.remotelocker.app.network.StreamDownloadResult(
+                            ok = false,
+                            error = "Could not create file in Downloads"
+                        )
+                    }
+
+                    val res = outStream.use { os ->
+                        client.downloadFileStream(
+                            pc = pc,
+                            fileName = fileName,
+                            outputStream = os,
+                            onProgress = { recvd, total ->
+                                val ratio = if (total > 0L) (recvd.toFloat() / total.toFloat()).coerceIn(0f, 1f) else 0f
+                                val pct = (ratio * 100f).toInt()
+                                _uiState.update {
+                                    it.copy(
+                                        transferProgress = ratio,
+                                        transferDetail = "$pct% • ${formatByteSize(recvd)} / ${formatByteSize(total)}"
+                                    )
+                                }
+                            }
+                        )
+                    }
+
+                    if (!res.ok) {
+                        targetUri?.let { runCatching { app.contentResolver.delete(it, null, null) } }
+                        targetFile?.let { runCatching { it.delete() } }
+                    }
+                    res
+                } catch (e: Exception) {
+                    targetUri?.let { runCatching { app.contentResolver.delete(it, null, null) } }
+                    targetFile?.let { runCatching { it.delete() } }
+                    com.remotelocker.app.network.StreamDownloadResult(
+                        ok = false,
+                        error = e.message ?: "Download failed"
                     )
                 }
             }
+
+            val suffix = if (result.sha256Verified) " (SHA-256 verified)" else ""
+            _uiState.update {
+                it.copy(
+                    isTransferringFile = false,
+                    transferLabel = "",
+                    transferProgress = 0f,
+                    transferDetail = "",
+                    activeTransport = if (result.ok) result.transport else it.activeTransport,
+                    clipNotice = if (result.ok) "Saved '$fileName' to Downloads/RemoteLocker$suffix" else (result.error ?: "Download failed")
+                )
+            }
+        }
+    }
+
+    fun deleteDroppedFile(fileName: String) {
+        val pc = _uiState.value.selectedDevice ?: return
+        viewModelScope.launch {
+            _uiState.update { it.copy(clipNotice = "Deleting $fileName...") }
+            val res = client.sendCommand(pc, "FILE_DELETE", fileName)
+            if (res.ok) {
+                res.payload?.let { applyFilesPayload(it) }
+                _uiState.update {
+                    it.copy(
+                        activeTransport = res.transport,
+                        clipNotice = "Deleted '$fileName' from PC Drops"
+                    )
+                }
+            } else {
+                _uiState.update { it.copy(clipNotice = res.error ?: "Could not delete file") }
+            }
+        }
+    }
+
+    private fun computeUriSizeAndSha256(context: Context, uri: Uri): Pair<Long, String>? {
+        return try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            var total = 0L
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                val buf = ByteArray(65536)
+                while (true) {
+                    val r = input.read(buf)
+                    if (r <= 0) break
+                    digest.update(buf, 0, r)
+                    total += r
+                }
+            } ?: return null
+            val hex = digest.digest().joinToString("") { "%02x".format(it) }
+            total to hex
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun formatByteSize(bytes: Long): String {
+        return when {
+            bytes < 1024L -> "$bytes B"
+            bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+            bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+            else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
         }
     }
 

@@ -23,6 +23,7 @@ import androidx.compose.material.icons.filled.CloudDownload
 import androidx.compose.material.icons.filled.CloudUpload
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.OpenInBrowser
@@ -33,6 +34,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -77,9 +79,9 @@ fun ClipboardTab(
         viewModel.fetchClipboardAndFiles()
     }
 
-    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) {
-            viewModel.uploadFileUriToPc(uri)
+    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.uploadFileUrisToPc(uris)
         }
     }
 
@@ -249,7 +251,7 @@ fun ClipboardTab(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(Icons.Default.UploadFile, contentDescription = null, tint = ElectricBlue, modifier = Modifier.size(20.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("Photo & File Drop", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        Text("LAN File & Photo Drop", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     }
                     if (state.isTransferringFile) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = EmeraldUnlocked)
@@ -257,7 +259,7 @@ fun ClipboardTab(
                 }
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Drops save to PC Downloads\\RemoteLocker Drops. Files shared from PC appear below.",
+                    text = "Streaming LAN drop up to 2 GB with SHA-256 integrity check (≤2.5 MB over Relay).",
                     color = SlateMuted,
                     fontSize = 12.sp
                 )
@@ -274,19 +276,60 @@ fun ClipboardTab(
                 ) {
                     Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
-                    Text("Drop Photo or File to PC", fontWeight = FontWeight.SemiBold)
+                    Text("Drop Photo(s) or File(s) to PC", fontWeight = FontWeight.SemiBold)
+                }
+
+                if (state.isTransferringFile && state.transferLabel.isNotBlank()) {
+                    Spacer(Modifier.height(12.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(ObsidianBg)
+                            .border(1.dp, CardBorder, RoundedCornerShape(10.dp))
+                            .padding(10.dp)
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = state.transferLabel,
+                                color = Color.White,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            LinearProgressIndicator(
+                                progress = { state.transferProgress },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(6.dp)
+                                    .clip(RoundedCornerShape(3.dp)),
+                                color = EmeraldUnlocked,
+                                trackColor = CardBorder
+                            )
+                            if (state.transferDetail.isNotBlank()) {
+                                Text(
+                                    text = state.transferDetail,
+                                    color = SlateMuted,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                        }
+                    }
                 }
 
                 if (state.droppedFiles.isNotEmpty()) {
                     Spacer(Modifier.height(12.dp))
                     Text("PC Drops Folder (tap ↓ to save to phone):", color = SlateMuted, fontSize = 12.sp)
                     Spacer(Modifier.height(6.dp))
-                    state.droppedFiles.take(8).forEachIndexed { idx, file ->
+                    state.droppedFiles.take(12).forEachIndexed { idx, file ->
                         if (idx > 0) HorizontalDivider(color = CardBorder, modifier = Modifier.padding(vertical = 4.dp))
                         DroppedFileRow(
                             file = file,
                             enabled = !state.isTransferringFile,
-                            onDownload = { viewModel.downloadFileFromPc(file.name) }
+                            onDownload = { viewModel.downloadFileFromPc(file.name) },
+                            onDelete = { viewModel.deleteDroppedFile(file.name) }
                         )
                     }
                 }
@@ -334,7 +377,8 @@ fun ClipboardTab(
 private fun DroppedFileRow(
     file: DroppedFileItem,
     enabled: Boolean,
-    onDownload: () -> Unit
+    onDownload: () -> Unit,
+    onDelete: () -> Unit
 ) {
     Row(
         modifier = Modifier
@@ -348,8 +392,11 @@ private fun DroppedFileRow(
             Text(file.name, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(formatBytes(file.sizeBytes), color = SlateMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
         }
-        IconButton(onClick = onDownload, enabled = enabled) {
+        IconButton(onClick = onDownload, enabled = enabled, modifier = Modifier.size(36.dp)) {
             Icon(Icons.Default.Download, contentDescription = "Download to Phone", tint = EmeraldUnlocked)
+        }
+        IconButton(onClick = onDelete, enabled = enabled, modifier = Modifier.size(36.dp)) {
+            Icon(Icons.Default.DeleteOutline, contentDescription = "Delete from PC Drops", tint = SlateMuted, modifier = Modifier.size(18.dp))
         }
     }
 }
@@ -415,8 +462,9 @@ private fun ClipboardHistoryRow(
 
 private fun formatBytes(bytes: Long): String {
     return when {
-        bytes < 1024 -> "$bytes B"
-        bytes < 1024 * 1024 -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
-        else -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+        else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
     }
 }

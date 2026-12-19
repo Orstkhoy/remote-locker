@@ -14,7 +14,7 @@ namespace RemoteLockerPC
         public const int DiscoveryUdpPort = 9848;
         public const string DiscoveryMagic = "REMOTELOCKER_DISCOVER_V1";
         private const int MaxJsonBodyBytes = 4 * 1024 * 1024;    // 4 MB
-        private const long MaxUploadBytes = 50L * 1024L * 1024L; // 50 MB LAN binary drop
+        private const long MaxUploadBytes = 2L * 1024L * 1024L * 1024L; // 2 GB streaming LAN drop
 
         private readonly AppConfig _config;
         private readonly LockManager _lockManager;
@@ -33,6 +33,7 @@ namespace RemoteLockerPC
         public string RelayStatus { get; private set; }
         public string LastEvent { get; private set; }
         public event Action StatusUpdated;
+        public event Action<string, long, long> TransferProgress;
 
         public NetworkService(
             AppConfig config,
@@ -213,7 +214,7 @@ namespace RemoteLockerPC
                             {
                                 { "ok", true },
                                 { "app", "RemoteLocker" },
-                                { "version", "2.2" },
+                                { "version", "2.3" },
                                 { "deviceId", _config.DeviceId },
                                 { "pcName", _config.PcName },
                                 { "locked", _lockManager.IsLocked }
@@ -225,14 +226,14 @@ namespace RemoteLockerPC
                         // Binary file upload over LAN (up to 50 MB)
                         if (method == "POST" && path == "/api/files/upload")
                         {
-                            HandleBinaryFileUpload(stream, headers, contentLength, initialBody);
+                            HandleBinaryFileUpload(client, stream, headers, contentLength, initialBody);
                             return;
                         }
 
                         // Binary file download over LAN
                         if (method == "GET" && path == "/api/files/download")
                         {
-                            HandleBinaryFileDownload(stream, headers, query);
+                            HandleBinaryFileDownload(client, stream, headers, query);
                             return;
                         }
 
@@ -272,6 +273,7 @@ namespace RemoteLockerPC
         }
 
         private void HandleBinaryFileUpload(
+            TcpClient client,
             NetworkStream stream,
             Dictionary<string, string> headers,
             long contentLength,
@@ -279,7 +281,7 @@ namespace RemoteLockerPC
         {
             if (contentLength <= 0 || contentLength > MaxUploadBytes)
             {
-                WriteHttpResponse(stream, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"File size must be between 1 byte and 50 MB\"}");
+                WriteHttpResponse(stream, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"File size must be between 1 byte and 2 GB\"}");
                 return;
             }
 
@@ -297,23 +299,48 @@ namespace RemoteLockerPC
                 return;
             }
 
+            string expectedSha = GetHeader(headers, "x-content-sha256");
+
             try
             {
-                byte[] fileBytes = ReadRemainingBody(stream, initialBody, (int)contentLength);
-                string savedName = _clipDrop.SaveDroppedFile(safeName, fileBytes);
-                LastEvent = "File dropped: " + savedName + " (" + FormatSize(fileBytes.Length) + ")";
+                client.ReceiveTimeout = 300000; // 5 min for large LAN transfers
+                string actualSha;
+                string savedName = _clipDrop.SaveDroppedFileStream(
+                    safeName,
+                    stream,
+                    contentLength,
+                    initialBody,
+                    expectedSha,
+                    (written, total) => RaiseTransferProgress("Receiving " + safeName, written, total),
+                    out actualSha);
+
+                RaiseTransferProgress("", 0, 0);
+                LastEvent = "LAN Drop received: " + savedName + " (" + FormatSize(contentLength) + ", SHA-256 OK)";
                 RaiseStatusUpdated();
                 WriteHttpResponse(stream, 200, "OK", JsonHelper.Serialize(new Dictionary<string, object>
                 {
                     { "ok", true },
                     { "fileName", savedName },
-                    { "sizeBytes", fileBytes.Length },
+                    { "sizeBytes", contentLength },
+                    { "sha256", actualSha },
+                    { "verified", !string.IsNullOrWhiteSpace(expectedSha) },
                     { "folder", _clipDrop.DropsDirectory },
                     { "transport", "lan" }
                 }));
             }
+            catch (InvalidDataException ex)
+            {
+                RaiseTransferProgress("", 0, 0);
+                LastEvent = "LAN Drop rejected: " + ex.Message;
+                RaiseStatusUpdated();
+                WriteHttpResponse(stream, 400, "Bad Request", JsonHelper.Serialize(new Dictionary<string, object>
+                {
+                    { "ok", false }, { "error", ex.Message }
+                }));
+            }
             catch (Exception ex)
             {
+                RaiseTransferProgress("", 0, 0);
                 WriteHttpResponse(stream, 500, "Internal Server Error", JsonHelper.Serialize(new Dictionary<string, object>
                 {
                     { "ok", false }, { "error", ex.Message }
@@ -321,7 +348,7 @@ namespace RemoteLockerPC
             }
         }
 
-        private void HandleBinaryFileDownload(NetworkStream stream, Dictionary<string, string> headers, string query)
+        private void HandleBinaryFileDownload(TcpClient client, NetworkStream stream, Dictionary<string, string> headers, string query)
         {
             string rawName = GetQueryParam(query, "name");
             string safeName = ClipboardAndDropService.SanitizeFileName(rawName);
@@ -345,28 +372,45 @@ namespace RemoteLockerPC
 
             try
             {
+                client.SendTimeout = 300000;
                 var fi = new FileInfo(fullPath);
+                string sha256 = ClipboardAndDropService.ComputeFileSha256Hex(fullPath);
                 string headerStr =
                     "HTTP/1.1 200 OK\r\n" +
                     "Content-Type: application/octet-stream\r\n" +
                     "Content-Length: " + fi.Length + "\r\n" +
+                    "X-Content-SHA256: " + sha256 + "\r\n" +
                     "Content-Disposition: attachment; filename=\"" + fi.Name.Replace("\"", "_") + "\"\r\n" +
                     "Connection: close\r\n\r\n";
                 byte[] hBytes = Encoding.ASCII.GetBytes(headerStr);
                 stream.Write(hBytes, 0, hBytes.Length);
 
+                long sent = 0;
+                long lastProgress = 0;
                 using (var fs = File.OpenRead(fullPath))
                 {
                     byte[] buf = new byte[65536];
                     int read;
                     while ((read = fs.Read(buf, 0, buf.Length)) > 0)
+                    {
                         stream.Write(buf, 0, read);
+                        sent += read;
+                        if (sent - lastProgress >= 262144 || sent == fi.Length)
+                        {
+                            lastProgress = sent;
+                            RaiseTransferProgress("Sending " + fi.Name, sent, fi.Length);
+                        }
+                    }
                 }
                 stream.Flush();
-                LastEvent = "Sent file to phone: " + fi.Name;
+                RaiseTransferProgress("", 0, 0);
+                LastEvent = "LAN Drop sent to phone: " + fi.Name + " (" + FormatSize(fi.Length) + ")";
                 RaiseStatusUpdated();
             }
-            catch { }
+            catch
+            {
+                RaiseTransferProgress("", 0, 0);
+            }
         }
 
         private void HandleBinaryScreenFrame(NetworkStream stream, Dictionary<string, string> headers, string query)
@@ -564,7 +608,7 @@ namespace RemoteLockerPC
                 "Content-Length: " + bodyBytes.Length + "\r\n" +
                 "Access-Control-Allow-Origin: *\r\n" +
                 "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n" +
-                "Access-Control-Allow-Headers: Content-Type, X-Device-Id, X-Timestamp, X-Nonce, X-Signature, X-Filename\r\n" +
+                "Access-Control-Allow-Headers: Content-Type, X-Device-Id, X-Timestamp, X-Nonce, X-Signature, X-Filename, X-Content-SHA256\r\n" +
                 "Connection: close\r\n\r\n";
             byte[] headerBytes = Encoding.ASCII.GetBytes(headers);
             stream.Write(headerBytes, 0, headerBytes.Length);
@@ -672,6 +716,19 @@ namespace RemoteLockerPC
                             { "files", _clipDrop.ListDroppedFiles() }
                         };
                         message = "File list OK";
+                        break;
+
+                    case "FILE_DELETE":
+                        string delName = (env.data ?? "").Trim();
+                        if (!_clipDrop.DeleteDroppedFile(delName))
+                            throw new FileNotFoundException("File not found");
+                        payload = new Dictionary<string, object>
+                        {
+                            { "deleted", ClipboardAndDropService.SanitizeFileName(delName) },
+                            { "files", _clipDrop.ListDroppedFiles() }
+                        };
+                        message = "Deleted " + ClipboardAndDropService.SanitizeFileName(delName);
+                        LastEvent = "Deleted dropped file: " + ClipboardAndDropService.SanitizeFileName(delName);
                         break;
 
                     case "FILE_UPLOAD_B64":
@@ -932,13 +989,20 @@ namespace RemoteLockerPC
         {
             if (bytes < 1024) return bytes + " B";
             if (bytes < 1024 * 1024) return Math.Round(bytes / 1024.0, 1) + " KB";
-            return Math.Round(bytes / (1024.0 * 1024.0), 2) + " MB";
+            if (bytes < 1024L * 1024L * 1024L) return Math.Round(bytes / (1024.0 * 1024.0), 2) + " MB";
+            return Math.Round(bytes / (1024.0 * 1024.0 * 1024.0), 2) + " GB";
         }
 
         private void RaiseStatusUpdated()
         {
             var handler = StatusUpdated;
             if (handler != null) handler();
+        }
+
+        private void RaiseTransferProgress(string label, long transferred, long total)
+        {
+            var handler = TransferProgress;
+            if (handler != null) handler(label, transferred, total);
         }
 
         public void Dispose()

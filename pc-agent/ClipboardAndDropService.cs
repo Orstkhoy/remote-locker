@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Threading;
 using System.Windows.Forms;
 
@@ -10,11 +12,13 @@ namespace RemoteLockerPC
 {
     /// <summary>
     /// Manages two-way Windows Clipboard sync, persistent clipboard history,
-    /// safe URL opening, and two-way File/Photo Drop in Downloads\RemoteLocker Drops.
+    /// safe URL opening, and two-way LAN File/Photo Drop with streaming SHA-256 verification
+    /// in Downloads\RemoteLocker Drops.
     /// </summary>
     public class ClipboardAndDropService : IDisposable
     {
         private const int MaxHistoryItems = 30;
+        private const int StreamChunkSize = 65536; // 64 KB chunks
         private readonly object _historyLock = new object();
         private readonly string _historyPath;
         private readonly string _dropsDir;
@@ -157,6 +161,7 @@ namespace RemoteLockerPC
             Directory.CreateDirectory(_dropsDir);
             var files = new DirectoryInfo(_dropsDir)
                 .GetFiles()
+                .Where(f => !f.Name.EndsWith(".part", StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(f => f.LastWriteTimeUtc)
                 .Take(40)
                 .Select(f => new Dictionary<string, object>
@@ -178,6 +183,106 @@ namespace RemoteLockerPC
             return Path.GetFileName(targetPath);
         }
 
+        /// <summary>
+        /// Streams an incoming binary upload directly to disk in 64 KB chunks while computing SHA-256.
+        /// Eliminates RAM buffering so multi-gigabyte LAN drops work reliably.
+        /// If expectedSha256 is provided and does not match, deletes the temp file and throws InvalidDataException.
+        /// </summary>
+        public string SaveDroppedFileStream(
+            string requestedName,
+            Stream inputStream,
+            long contentLength,
+            byte[] initialBody,
+            string expectedSha256,
+            Action<long, long> onProgress,
+            out string actualSha256)
+        {
+            Directory.CreateDirectory(_dropsDir);
+            string safeName = SanitizeFileName(requestedName);
+            string tempPath = Path.Combine(_dropsDir, ".rl_upload_" + Guid.NewGuid().ToString("N") + ".part");
+            actualSha256 = "";
+
+            try
+            {
+                long totalWritten = 0;
+                using (var sha = SHA256.Create())
+                using (var fs = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, StreamChunkSize))
+                {
+                    if (initialBody != null && initialBody.Length > 0)
+                    {
+                        int toWrite = (int)Math.Min(initialBody.Length, contentLength);
+                        if (toWrite > 0)
+                        {
+                            fs.Write(initialBody, 0, toWrite);
+                            sha.TransformBlock(initialBody, 0, toWrite, null, 0);
+                            totalWritten += toWrite;
+                            if (onProgress != null) onProgress(totalWritten, contentLength);
+                        }
+                    }
+
+                    byte[] buf = new byte[StreamChunkSize];
+                    long lastProgressBytes = totalWritten;
+                    while (totalWritten < contentLength)
+                    {
+                        int want = (int)Math.Min(buf.Length, contentLength - totalWritten);
+                        int n = inputStream.Read(buf, 0, want);
+                        if (n <= 0)
+                            throw new IOException("Upload truncated before Content-Length was reached");
+
+                        fs.Write(buf, 0, n);
+                        sha.TransformBlock(buf, 0, n, null, 0);
+                        totalWritten += n;
+
+                        if (onProgress != null && (totalWritten - lastProgressBytes >= 262144 || totalWritten == contentLength))
+                        {
+                            lastProgressBytes = totalWritten;
+                            onProgress(totalWritten, contentLength);
+                        }
+                    }
+
+                    sha.TransformFinalBlock(new byte[0], 0, 0);
+                    actualSha256 = BytesToHex(sha.Hash);
+                    fs.Flush();
+                }
+
+                if (!string.IsNullOrWhiteSpace(expectedSha256))
+                {
+                    string expectedNorm = expectedSha256.Trim().ToLowerInvariant();
+                    if (!Security.ConstantTimeEquals(actualSha256, expectedNorm))
+                    {
+                        throw new InvalidDataException("SHA-256 checksum mismatch (expected " + expectedNorm + ", got " + actualSha256 + ")");
+                    }
+                }
+
+                string targetPath = GetUniquePath(_dropsDir, safeName);
+                File.Move(tempPath, targetPath);
+                return Path.GetFileName(targetPath);
+            }
+            catch
+            {
+                try { if (File.Exists(tempPath)) File.Delete(tempPath); } catch { }
+                throw;
+            }
+        }
+
+        public static string ComputeFileSha256Hex(string fullPath)
+        {
+            using (var sha = SHA256.Create())
+            using (var fs = new FileStream(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read, StreamChunkSize))
+            {
+                byte[] hash = sha.ComputeHash(fs);
+                return BytesToHex(hash);
+            }
+        }
+
+        public bool DeleteDroppedFile(string requestedName)
+        {
+            string fullPath = ResolveDroppedFilePath(requestedName);
+            if (fullPath == null) return false;
+            File.Delete(fullPath);
+            return true;
+        }
+
         public string CopyLocalFileToDrops(string sourcePath)
         {
             if (string.IsNullOrEmpty(sourcePath) || !File.Exists(sourcePath))
@@ -194,6 +299,8 @@ namespace RemoteLockerPC
             string safeName = SanitizeFileName(requestedName);
             string full = Path.GetFullPath(Path.Combine(_dropsDir, safeName));
             string dirFull = Path.GetFullPath(_dropsDir);
+            if (!dirFull.EndsWith(Path.DirectorySeparatorChar.ToString()))
+                dirFull += Path.DirectorySeparatorChar;
             if (!full.StartsWith(dirFull, StringComparison.OrdinalIgnoreCase) || !File.Exists(full))
                 return null;
             return full;
@@ -227,6 +334,14 @@ namespace RemoteLockerPC
                 if (!File.Exists(candidate)) return candidate;
             }
             return Path.Combine(dir, stem + "_" + Guid.NewGuid().ToString("N").Substring(0, 6) + ext);
+        }
+
+        private static string BytesToHex(byte[] bytes)
+        {
+            var sb = new StringBuilder(bytes.Length * 2);
+            for (int i = 0; i < bytes.Length; i++)
+                sb.Append(bytes[i].ToString("x2"));
+            return sb.ToString();
         }
 
         private void AddHistoryItem(string text, string source)
